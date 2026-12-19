@@ -1,1 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Art Room | Mindful Mosaic</title>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <style>
+        body { margin: 0; background: #0f172a; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; }
+        #canvas-container { width: 90vw; max-width: 800px; aspect-ratio: 4/3; background: #1e293b; border-radius: 16px; overflow: hidden; position: relative; box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5); }
+        canvas { width: 100%; height: 100%; cursor: crosshair; touch-action: none; display: block; }
+        .loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #94a3b8; font-family: system-ui, sans-serif; font-size: 1rem; letter-spacing: 0.05em; background: #1e293b; z-index: 10; transition: opacity 0.5s; }
+        .loading.hidden { opacity: 0; pointer-events: none; }
+    </style>
+</head>
+<body>
+    <div id="canvas-container">
+        <div class="loading" id="loading">Connecting to session...</div>
+        <canvas id="art-canvas"></canvas>
+    </div>
 
+    <script>
+        // SUPABASE CONFIGURATION
+        const SUPABASE_URL = 'https://onvierszfarwsxcwskbf.supabase.co';
+        const SUPABASE_PUBLIC_KEY = '[sb_publishable_qXYs-Ss5ozwzjcPHPUzIXA_ly_5wHmw]';
+        
+        const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLIC_KEY);
+        const canvas = document.getElementById('art-canvas');
+        const ctx = canvas.getContext('2d');
+        const loading = document.getElementById('loading');
+        
+        // Extract session token from URL: ?token=abc123
+        const sessionToken = new URLSearchParams(window.location.search).get('token') || 'default-session';
+        
+        let isDrawing = false;
+        let lastX = 0, lastY = 0;
+        let strokeBuffer = [];
+        const BATCH_SIZE = 5;
+        
+        function resizeCanvas() {
+            const rect = canvas.parentElement.getBoundingClientRect();
+            canvas.width = rect.width * window.devicePixelRatio;
+            canvas.height = rect.height * window.devicePixelRatio;
+            ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.strokeStyle = '#f8fafc';
+            ctx.lineWidth = 3;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        function getPos(e) {
+            const rect = canvas.getBoundingClientRect();
+            const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+            const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+            return { x: clientX - rect.left, y: clientY - rect.top };
+        }
+
+        function drawSegment(x1, y1, x2, y2) {
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x2, y2);
+            ctx.stroke();
+        }
+
+        canvas.addEventListener('mousedown', (e) => { isDrawing = true; const pos = getPos(e); lastX = pos.x; lastY = pos.y; });
+        canvas.addEventListener('mousemove', (e) => {
+            if (!isDrawing) return;
+            const pos = getPos(e);
+            drawSegment(lastX, lastY, pos.x, pos.y);
+            strokeBuffer.push({ x1: lastX, y1: lastY, x2: pos.x, y2: pos.y });
+            lastX = pos.x; lastY = pos.y;
+            if (strokeBuffer.length >= BATCH_SIZE) saveStrokes();
+        });
+        canvas.addEventListener('mouseup', () => { isDrawing = false; saveStrokes(); });
+        canvas.addEventListener('mouseleave', () => { isDrawing = false; saveStrokes(); });
+
+        canvas.addEventListener('touchstart', (e) => { e.preventDefault(); isDrawing = true; const pos = getPos(e); lastX = pos.x; lastY = pos.y; }, { passive: false });
+        canvas.addEventListener('touchmove', (e) => {
+            if (!isDrawing) return;
+            e.preventDefault();
+            const pos = getPos(e);
+            drawSegment(lastX, lastY, pos.x, pos.y);
+            strokeBuffer.push({ x1: lastX, y1: lastY, x2: pos.x, y2: pos.y });
+            lastX = pos.x; lastY = pos.y;
+            if (strokeBuffer.length >= BATCH_SIZE) saveStrokes();
+        }, { passive: false });
+        canvas.addEventListener('touchend', () => { isDrawing = false; saveStrokes(); });
+
+        async function saveStrokes() {
+            if (strokeBuffer.length === 0) return;
+            const strokesToSave = [...strokeBuffer];
+            strokeBuffer = [];
+            
+            await supabase.from('art_sessions').upsert(
+                { session_token: sessionToken, canvas_data: strokesToSave },
+                { onConflict: 'session_token' }
+            );
+        }
+
+        async function initRealtime() {
+            const { data, error } = await supabase
+                .from('art_sessions')
+                .select('canvas_data')
+                .eq('session_token', sessionToken)
+                .single();
+                
+            if (!error && data?.canvas_data && Array.isArray(data.canvas_data)) {
+                data.canvas_data.forEach(s => drawSegment(s.x1, s.y1, s.x2, s.y2));
+            }
+            loading.classList.add('hidden');
+
+            supabase.channel(`art-${sessionToken}`)
+                .on('postgres_changes', { 
+                    event: 'UPDATE', schema: 'public', table: 'art_sessions',
+                    filter: `session_token=eq.${sessionToken}`
+                }, payload => {
+                    const newStrokes = payload.new.canvas_data;
+                    if (Array.isArray(newStrokes)) {
+                        newStrokes.slice(strokeBuffer.length).forEach(s => drawSegment(s.x1, s.y1, s.x2, s.y2));
+                    }
+                })
+                .subscribe();
+        }
+
+        initRealtime();
+    </script>
+</body>
+</html>
